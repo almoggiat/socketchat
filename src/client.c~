@@ -1,0 +1,144 @@
+
+#include <unistd.h>
+#include <sys/socket.h>
+#include <sys/un.h>
+#include <pthread.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <signal.h>
+
+#define SOCKET_PATH "/tmp/server_socket"
+#define MESSAGE_SIZE 256
+
+int socket_fd;
+
+volatile sig_atomic_t stopping = 0;
+
+void sig_handler(int signum)
+{
+    (void)signum;
+    stopping = 1;
+    close(socket_fd);
+}
+
+/* Receives messages from the server */
+void *receive_messages(void *arg)
+{
+    (void)arg;
+
+    char message[MESSAGE_SIZE];
+
+    while (!stopping)
+    {
+        ssize_t bytes = read(socket_fd, message, sizeof(message) - 1);
+
+        if (bytes <= 0)
+            break;
+
+        message[bytes] = '\0';
+
+        printf("\n%s\n", message);
+        printf("> ");
+        fflush(stdout);
+    }
+
+    stopping = 1;
+    return NULL;
+}
+
+int main(int argc, char *argv[])
+{
+    if (argc != 2)
+    {
+        fprintf(stderr, "Usage: %s <username>\n", argv[0]);
+        return EXIT_FAILURE;
+    }
+
+    if (strlen(argv[1]) >= 16)
+    {
+        fprintf(stderr, "Username must be shorter than 16 characters\n");
+        return EXIT_FAILURE;
+    }
+
+    signal(SIGINT, sig_handler);
+    signal(SIGTERM, sig_handler);
+
+    /* Create socket */
+    socket_fd = socket(PF_LOCAL, SOCK_STREAM, 0);
+
+    if (socket_fd < 0)
+    {
+        perror("socket");
+        return EXIT_FAILURE;
+    }
+
+    /* Initialize server address */
+    struct sockaddr_un server_addr;
+
+    memset(&server_addr, 0, sizeof(server_addr));
+    server_addr.sun_family = AF_LOCAL;
+
+    strcpy(server_addr.sun_path, SOCKET_PATH);
+
+    /* Connect to server */
+    if (connect(socket_fd, (struct sockaddr *)&server_addr,
+                SUN_LEN(&server_addr)) < 0)
+    {
+        perror("connect");
+        close(socket_fd);
+        return EXIT_FAILURE;
+    }
+
+    printf("Connected to server as %s\n", argv[1]);
+
+    /* Send username as first message (handshake) */
+    if (send(socket_fd, argv[1], strlen(argv[1]), 0) < 0)
+    {
+        perror("send");
+        close(socket_fd);
+        return EXIT_FAILURE;
+    }
+
+    /* Start receiving thread */
+    pthread_t receiver_thread;
+
+    if (pthread_create(&receiver_thread, NULL, receive_messages, NULL) != 0)
+    {
+        perror("pthread_create");
+        close(socket_fd);
+        return EXIT_FAILURE;
+    }
+
+    /* Read messages from standard input */
+    char message[MESSAGE_SIZE];
+
+    while (!stopping)
+    {
+        printf("> ");
+        fflush(stdout);
+
+        if (fgets(message, sizeof(message), stdin) == NULL)
+            break;
+
+        if (strcmp(message, "/quit\n") == 0)
+            break;
+
+        if (send(socket_fd, message, strlen(message), 0) < 0)
+        {
+            perror("send");
+            break;
+        }
+    }
+
+    stopping = 1;
+
+    shutdown(socket_fd, SHUT_RDWR);
+    close(socket_fd);
+
+    pthread_join(receiver_thread, NULL);
+
+    printf("Disconnected from server.\n");
+
+    return EXIT_SUCCESS;
+}
